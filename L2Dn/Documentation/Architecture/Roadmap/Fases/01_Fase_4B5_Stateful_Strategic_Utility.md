@@ -561,6 +561,22 @@ Posture: ControlRange
   Reason             = TargetInsideRange
 ```
 
+```text
+Posture: Disengage
+  AttackBias         = -300
+  ApproachBias       = -400
+  OffensiveSkillBias = -250
+  HealBias           = +100
+  FleeBias           = +450
+  RetreatBias        = +500
+  PreferredRange     = max(500, basePreferredRange)
+  Reason             = FleeCondition
+```
+
+`Neutral` produce una directiva identidad: todos los biases son `0` y conserva el rango base.
+La razón mostrada en los ejemplos es ilustrativa; el builder siempre preserva la razón real
+registrada por `PostureStabilityGate`.
+
 Los biases son `int` (escala ±1000). Sin floats.
 
 ### Rango de Tactical Scores
@@ -622,6 +638,16 @@ PreferMobility     → Approach > MaintainRange > Retreat > Flee > Attack > Offe
 ```
 
 Configurable por Style. Explícito y testeable.
+
+```text
+Balanced            → PreferOffensive
+AggressivePressure  → PreferOffensive
+RangedControl       → PreferMobility
+Survival            → PreferDefensive
+```
+
+La política sólo participa cuando los scores son exactamente iguales. No modifica eligibility,
+no reemplaza el score y no se aplica al pipeline Static/Disabled de Fase 4B.
 
 ---
 

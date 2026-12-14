@@ -29,7 +29,8 @@ internal readonly record struct NpcTacticalPolicy(
     double FleeHpPercent,
     int PreferredRange,
     int MaintainRangeScore = 0,
-    int RetreatScore = 0)
+    int RetreatScore = 0,
+    NpcTieBreakPolicy? TieBreakPolicy = null)
 {
     public static NpcTacticalPolicy Baseline(NpcIntelligenceProfile profile) => new(
         NpcTacticalBaseline.BasicAttackScore,
@@ -50,6 +51,26 @@ internal readonly record struct NpcTacticalPolicy(
         strategy.Profile.HealHpPercent,
         strategy.EffectiveFleeHpPercent,
         strategy.EffectivePreferredRange);
+
+    public static NpcTacticalPolicy FromStrategy(
+        NpcStrategyDecision strategy,
+        in NpcStrategyDirective directive) => new(
+        StrategicDirectiveBuilder.ApplyBias(strategy.Profile.BasicAttackScore, directive.AttackBias),
+        StrategicDirectiveBuilder.ApplyBias(strategy.Profile.ApproachScore, directive.ApproachBias),
+        StrategicDirectiveBuilder.ApplyBias(
+            strategy.Profile.OffensiveSkillScore, directive.OffensiveSkillBias),
+        StrategicDirectiveBuilder.ApplyBias(strategy.Profile.HealScore, directive.HealBias),
+        StrategicDirectiveBuilder.ApplyBias(strategy.Profile.FleeScore, directive.FleeBias),
+        strategy.Profile.HealHpPercent,
+        strategy.EffectiveFleeHpPercent,
+        directive.PreferredRange,
+        MaintainRangeScore: directive.Posture == NpcStrategicPosture.ControlRange
+            ? StrategicDirectiveBuilder.ApplyBias(0, directive.RetreatBias)
+            : 0,
+        RetreatScore: directive.Posture is NpcStrategicPosture.Recover or NpcStrategicPosture.Disengage
+            ? StrategicDirectiveBuilder.ApplyBias(0, directive.RetreatBias)
+            : 0,
+        TieBreakPolicy: NpcTacticalTieBreaker.Resolve(strategy.Archetype));
 }
 
 public sealed class TacticalActionEvaluator
@@ -77,10 +98,17 @@ public sealed class TacticalActionEvaluator
         EvaluateCore(perception, profile, NpcTacticalPolicy.FromStrategy(strategy), targetDistance,
             targetCollisionRadius, diagnostics, offensiveSkillSuppression);
 
+    internal NpcTacticalScore Evaluate(NpcPerceptionSnapshot perception, NpcIntelligenceProfile profile,
+        NpcStrategyDecision strategy, in NpcStrategyDirective directive, double targetDistance,
+        double targetCollisionRadius, NpcStrategyDiagnosticsCollector? diagnostics,
+        NpcStrategyCandidateEligibility? offensiveSkillSuppression = null) =>
+        EvaluateCore(perception, profile, NpcTacticalPolicy.FromStrategy(strategy, in directive),
+            targetDistance, targetCollisionRadius, diagnostics, offensiveSkillSuppression,
+            suggestedRetreatRange: directive.PreferredRange);
+
     /// <summary>
     /// Test/diagnostic seam: evaluates with explicit MaintainRange and Retreat scores injected.
-    /// Production callers use Baseline or FromStrategy (both default these scores to 0 = never selected).
-    /// In 4B.5.9, NpcStrategyDirective will fill these values via NpcTacticalPolicy.
+    /// Production adaptive callers obtain these scores from NpcStrategyDirective.
     /// </summary>
     internal NpcTacticalScore Evaluate(NpcPerceptionSnapshot perception, NpcIntelligenceProfile profile,
         double targetDistance, double targetCollisionRadius,
@@ -110,7 +138,8 @@ public sealed class TacticalActionEvaluator
                 NpcStrategyCandidateEligibility.HpThresholdNotMet));
         if (fleeEligible)
         {
-            selected = Prefer(selected, new NpcTacticalScore(NpcTacticalAction.Flee, policy.FleeScore));
+            selected = Prefer(selected, new NpcTacticalScore(NpcTacticalAction.Flee, policy.FleeScore),
+                policy.TieBreakPolicy);
         }
 
         NpcSkillObservation? heal = SelectSkill(perception, NpcSkillCategory.Heal, true);
@@ -125,7 +154,8 @@ public sealed class TacticalActionEvaluator
         if (healReady && healHpEligible)
         {
             selected = Prefer(selected,
-                new NpcTacticalScore(NpcTacticalAction.CastSkill, policy.HealScore, heal));
+                new NpcTacticalScore(NpcTacticalAction.CastSkill, policy.HealScore, heal),
+                policy.TieBreakPolicy);
         }
 
         int physicalAttackRange = Math.Max(1, perception.State.Combat.PhysicalAttackRange);
@@ -154,7 +184,7 @@ public sealed class TacticalActionEvaluator
                 if (offensiveSkillSuppression == null)
                 {
                     selected = Prefer(selected, new NpcTacticalScore(NpcTacticalAction.CastSkill,
-                        policy.OffensiveSkillScore, offensive));
+                        policy.OffensiveSkillScore, offensive), policy.TieBreakPolicy);
                 }
             }
             else
@@ -167,7 +197,8 @@ public sealed class TacticalActionEvaluator
                     NpcStrategyCandidateEligibility.Eligible, offensive.Value.SkillId,
                     offensive.Value.Level));
                 selected = Prefer(selected, new NpcTacticalScore(NpcTacticalAction.Approach,
-                    policy.ApproachScore, offensive, Math.Max(1, desiredRange)));
+                    policy.ApproachScore, offensive, Math.Max(1, desiredRange)),
+                    policy.TieBreakPolicy);
             }
         }
         else
@@ -192,7 +223,7 @@ public sealed class TacticalActionEvaluator
             ? new NpcTacticalScore(NpcTacticalAction.Approach, policy.ApproachScore,
                 null, physicalAttackRange)
             : new NpcTacticalScore(NpcTacticalAction.BasicAttack, policy.BasicAttackScore);
-        selected = Prefer(selected, physical);
+        selected = Prefer(selected, physical, policy.TieBreakPolicy);
 
         // MaintainRange / Retreat — only eligible when a retreat range hint is provided (4B.5.9).
         // In Disabled / Static Strategy V1, suggestedRetreatRange is always null → scores = 0 →
@@ -208,15 +239,17 @@ public sealed class TacticalActionEvaluator
                 // Target too close → retreat to preferred range.
                 selected = Prefer(selected,
                     new NpcTacticalScore(NpcTacticalAction.MaintainRange, policy.MaintainRangeScore,
-                        null, retreatRange));
+                        null, retreatRange), policy.TieBreakPolicy);
             }
             else if (targetDistance > retreatRange + Tolerance && policy.MaintainRangeScore > 0)
             {
                 // Target too far → approach with explicit range (score+1 makes priority explicit
                 // over the generic physical Approach without a retreat hint).
                 selected = Prefer(selected,
-                    new NpcTacticalScore(NpcTacticalAction.Approach, policy.ApproachScore + 1,
-                        null, retreatRange));
+                    new NpcTacticalScore(NpcTacticalAction.Approach,
+                        Math.Min(StrategicDirectiveBuilder.MaximumTacticalScore,
+                            policy.ApproachScore + 1),
+                        null, retreatRange), policy.TieBreakPolicy);
             }
             // else: in band [retreatRange-60, retreatRange+60] → no range movement emitted.
 
@@ -225,7 +258,7 @@ public sealed class TacticalActionEvaluator
                 // Pure tactical retreat — always move away to preferred range regardless of current distance.
                 selected = Prefer(selected,
                     new NpcTacticalScore(NpcTacticalAction.Retreat, policy.RetreatScore,
-                        null, retreatRange));
+                        null, retreatRange), policy.TieBreakPolicy);
             }
         }
 
@@ -244,6 +277,8 @@ public sealed class TacticalActionEvaluator
         .Cast<NpcSkillObservation?>()
         .FirstOrDefault();
 
-    private static NpcTacticalScore Prefer(NpcTacticalScore current, NpcTacticalScore candidate) =>
-        candidate.Score > current.Score ? candidate : current;
+    private static NpcTacticalScore Prefer(
+        in NpcTacticalScore current,
+        in NpcTacticalScore candidate,
+        NpcTieBreakPolicy? policy) => NpcTacticalTieBreaker.Prefer(in current, in candidate, policy);
 }
